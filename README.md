@@ -92,11 +92,11 @@ Durante la demo, cualquiera de los integrantes del grupo podrá ser consultado s
 - Cómo se maneja el envío de paquetes cuando aún no se conoce la dirección MAC de destino.
 
 ## Recomendación repasar del Kurose los siguientes temas:
- 4.3.3 Network Address Translation (NAT)
- 4.4 Generalized Forwarding and SDN, incluyendo:
- 4.4.1 Match
- 4.4.2 Action
- 4.4.3 OpenFlow Examples of Match-plus-action in Action
- 6.4 Switched Local Area Networks, incluyendo:
- 6.4.1 Link-Layer Addressing and ARP
- 6.4.3 Link-Layer Switches
+- 4.3.3 Network Address Translation (NAT)
+- 4.4 Generalized Forwarding and SDN, incluyendo:
+    - 4.4.1 Match
+    - 4.4.2 Action
+    - 4.4.3 OpenFlow Examples of Match-plus-action in Action
+- 6.4 Switched Local Area Networks, incluyendo:
+    - 6.4.1 Link-Layer Addressing and ARP
+    - 6.4.3 Link-Layer Switches

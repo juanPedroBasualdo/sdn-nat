@@ -125,12 +125,21 @@ class ProtoRouter(object):
         
         # Instalar Flujo Saliente
         fm = of.ofp_flow_mod()
-        fm.idle_timeout = 10
+        fm.idle_timeout = 10  # 5 minutos para conexiones TCP activas
+        fm.hard_timeout = 600   # 10 minutos máximo para liberar recursos
+        fm.priority = of.OFP_DEFAULT_PRIORITY + 10
         # Filtro (Saliente)
         fm.match.nw_src = ip_pkt.srcip
         fm.match.nw_dst = ip_pkt.dstip
         fm.match.dl_type = 0x800
         fm.match.in_port = in_port
+        
+        # Agregar matching de puertos TCP/UDP si aplica
+        if hasattr(ip_pkt, 'protocol'):
+            fm.match.nw_proto = ip_pkt.protocol
+            if hasattr(ip_pkt, 'payload') and hasattr(ip_pkt.payload, 'srcport'):
+                fm.match.tp_src = ip_pkt.payload.srcport
+                fm.match.tp_dst = ip_pkt.payload.dstport
         
         # Acción (Saliente)
         fm.actions.append(of.ofp_action_dl_addr.set_src(PUBLIC_MAC))
@@ -141,11 +150,20 @@ class ProtoRouter(object):
         # Instalar Flujo Entrante (para respuesta)
         fm_back = of.ofp_flow_mod()
         fm_back.idle_timeout = 10
+        fm_back.hard_timeout = 600   # 10 minutos máximo para liberar recursos
+        fm_back.priority = of.OFP_DEFAULT_PRIORITY + 10
         # Filtro (Entrante)
         fm_back.match.nw_src = ip_pkt.dstip
         fm_back.match.nw_dst = ip_pkt.srcip
         fm_back.match.dl_type = 0x800
         fm_back.match.in_port = PUBLIC_PORT
+        
+        # Agregar matching de puertos TCP/UDP
+        if hasattr(ip_pkt, 'protocol'):
+            fm_back.match.nw_proto = ip_pkt.protocol
+            if hasattr(ip_pkt, 'payload') and hasattr(ip_pkt.payload, 'srcport'):
+                fm_back.match.tp_src = ip_pkt.payload.dstport  # Invertido para respuesta
+                fm_back.match.tp_dst = ip_pkt.payload.srcport
         
         src_mac = self.arp_table.lookup(ip_pkt.srcip)
         if src_mac is None:
@@ -172,26 +190,38 @@ class ProtoRouter(object):
         """Install inbound flow (public -> private)"""
         log_color(GREEN, f"Instalando flujo entrante: {ip_pkt.srcip} -> {ip_pkt.dstip}")
         
- 
+        # Determinar el puerto de salida basado en la MAC destino
+        # En lugar de FLOOD, deberíamos usar el puerto específico donde está el host
+        # Por ahora usamos el puerto de entrada como fallback
+        out_port = in_port  # todo tabla arp
+        
         fm = of.ofp_flow_mod()
         fm.idle_timeout = 10
+        fm.hard_timeout = 600   # 10 minutos máximo para liberar recursos
+        fm.priority = of.OFP_DEFAULT_PRIORITY + 10
         fm.match.nw_src = ip_pkt.srcip
         fm.match.nw_dst = ip_pkt.dstip
         fm.match.dl_type = 0x0800  # IPv4
-        fm.match.in_port = in_port  
+        fm.match.in_port = in_port
+        
+        # Agregar matching de puertos TCP/UDP si aplica
+        if hasattr(ip_pkt, 'protocol'):
+            fm.match.nw_proto = ip_pkt.protocol
+            if hasattr(ip_pkt, 'payload') and hasattr(ip_pkt.payload, 'srcport'):
+                fm.match.tp_src = ip_pkt.payload.srcport
+                fm.match.tp_dst = ip_pkt.payload.dstport
         
         fm.actions.append(of.ofp_action_dl_addr.set_src(PRIVATE_MAC))
         fm.actions.append(of.ofp_action_dl_addr.set_dst(dst_mac))
-        fm.actions.append(of.ofp_action_output(port=of.OFPP_FLOOD))  
+        fm.actions.append(of.ofp_action_output(port=out_port))
         
         self.connection.send(fm)
         
-   
         packet.src = PRIVATE_MAC
         packet.dst = dst_mac
         msg = of.ofp_packet_out()
         msg.data = packet.pack()
-        msg.actions.append(of.ofp_action_output(port=of.OFPP_FLOOD))
+        msg.actions.append(of.ofp_action_output(port=out_port))
         self.connection.send(msg)
         
         log_color(CYAN, f"ENVIANDO: {ip_pkt.srcip} -> {ip_pkt.dstip} | {PRIVATE_MAC} -> {dst_mac}")

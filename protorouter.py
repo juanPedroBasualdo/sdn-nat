@@ -26,10 +26,18 @@ PUBLIC_MAC = EthAddr("00:00:00:aa:aa:cc")   # MAC del router hacia la red públi
 PRIVATE_MAC = EthAddr("00:00:00:bb:bb:ab")  # MAC del router hacia la red privada
 PUBLIC_PORT = 1                             # Puerto del switch conectado a la red pública
 
+ARP_TIMEOUT = 60                            # Segundos antes de expirar una entrada ARP
+NAT_LIFE_TIME = 300                         # Segundos antes de expirar una traducción NAT (TCP/UDP)
+ICMP_LIFE_TIME = 120                        # Segundos antes de expirar una traducción ICMP
+PAT_PORT_MIN = 10000                        # Primer puerto público asignable por PAT
+PAT_PORT_MAX = 65000                        # Último puerto público asignable por PAT
+FLOW_IDLE_TIMEOUT = 10                      # Segundos de inactividad antes de que el switch borre un flow
+ARP_REQUEST_COOLDOWN = 2                    # Segundos mínimos entre solicitudes ARP repetidas para el mismo IP
+
 
 class ARPTable:
     """Dynamic ARP table with timeout"""
-    def __init__(self, timeout=60):
+    def __init__(self, timeout=ARP_TIMEOUT):
         self.entries = {}  # IP -> (MAC, switch_port, timestamp)
         self.timeout = timeout
 
@@ -65,10 +73,11 @@ class NATTable:
       - Outbound: (protocol, private IP, private port) -> public port
       - Inbound:  (protocol, public port)              -> (private IP, private port)
     """
-    def __init__(self, life_time=300):
+    def __init__(self, life_time=NAT_LIFE_TIME):
         self.outbound = {}  # (protocol, priv_ip, priv_port) -> (pub_port, timestamp)
         self.inbound = {}   # (protocol, pub_port) -> (priv_ip, priv_port, timestamp)
         self.life_time = life_time
+        self.refcount = {}  # (protocol, priv_ip, priv_port) -> cantidad de flows OpenFlow activos
 
     def add(self, protocol, priv_ip, priv_port, pub_port):
         """Register a connection in both directions"""
@@ -103,6 +112,32 @@ class NATTable:
         """Check if a public port is already assigned for this protocol"""
         return self.lookup_inbound(protocol, pub_port) is not None
 
+    def peek_priv(self, protocol, pub_port):
+        """Lookup crudo (sin tocar timestamp ni expirar) para identificar un mapeo
+        a partir del puerto público. Lo usa _handle_FlowRemoved."""
+        entry = self.inbound.get((protocol, pub_port))
+        if entry is None:
+            return None
+        priv_ip, priv_port, _ = entry
+        return priv_ip, priv_port
+
+    def mark_flows_installed(self, protocol, priv_ip, priv_port, count=1):
+        """Registra que 'count' flows OpenFlow nuevos dependen de este mapeo"""
+        key = (protocol, priv_ip, priv_port)
+        self.refcount[key] = self.refcount.get(key, 0) + count
+
+    def release_flow(self, protocol, priv_ip, priv_port):
+        """Llamado desde _handle_FlowRemoved cuando uno de esos flows expira.
+        Libera el puerto público para reuso recién cuando ningún flow lo usa más."""
+        key = (protocol, priv_ip, priv_port)
+        if key not in self.refcount:
+            return
+        self.refcount[key] -= 1
+        if self.refcount[key] <= 0:
+            pub_port, _ = self.outbound.get(key, (None, None))
+            self._remove(protocol, priv_ip, priv_port, pub_port)
+            self.refcount.pop(key, None)
+
     def _touch(self, protocol, priv_ip, priv_port, pub_port):
         """Create/refresh both directions of a connection with the current time"""
         now = time.time()
@@ -117,7 +152,7 @@ class NATTable:
 
 class ICMPTable:
     """Dynamic and ephemeral translation table, for ICMP"""
-    def __init__(self, life_time=120):
+    def __init__(self, life_time=ICMP_LIFE_TIME):
         self.entries = {} # ICMP ID -> (Private IP, life time)
         self.life_time = life_time
 
@@ -147,14 +182,14 @@ class ProtoRouter(object):
         connection.addListeners(self)
 
         # NAT Stuff
-        self.MIN_PORT = 10000
-        self.MAX_PORT = 65000
+        self.MIN_PORT = PAT_PORT_MIN
+        self.MAX_PORT = PAT_PORT_MAX
         self.current_port = self.MIN_PORT
         self.nat_table = NATTable()
         self.icmp_table = ICMPTable()
 
         # ARP Stuff
-        self.arp_table = ARPTable(timeout=60)
+        self.arp_table = ARPTable(timeout=ARP_TIMEOUT)
         self.pending_packets = {} # NOTE: dstip -> (event, packet, port)
         self.arp_requests = {} # NOTE: target_ip -> time
 
@@ -190,6 +225,28 @@ class ProtoRouter(object):
             self.handle_ip(event)
         else:
             log_color(YELLOW, f"Paquete ignorado: protocolo distinto de IPv4 o ARP. (tipo: {event.parsed.type})")
+
+    def _handle_FlowRemoved(self, event):
+        """Libera reactivamente el puerto público de un mapeo NAT cuando alguno
+        de los flows que lo usaban expira (en vez de esperar a que lo pisotee
+        el chequeo perezoso por tiempo en NATTable)."""
+        match = event.ofp.match
+        protocol = match.nw_proto
+        if protocol not in (ipv4.TCP_PROTOCOL, ipv4.UDP_PROTOCOL):
+            return
+
+        if match.nw_dst == PUBLIC_IP:
+            # Era el flujo de respuesta (entrante): el puerto público está en tp_dst
+            mapping = self.nat_table.peek_priv(protocol, match.tp_dst)
+            if mapping is None:
+                return
+            priv_ip, priv_port = mapping
+        else:
+            # Era el flujo saliente: el propio match ya identifica el mapeo
+            priv_ip, priv_port = match.nw_src, match.tp_src
+
+        self.nat_table.release_flow(protocol, priv_ip, priv_port)
+        log_color(YELLOW, f"FlowRemoved: liberando referencia NAT de {priv_ip}:{priv_port} (proto {protocol})")
 
     def handle_ip(self, event):
         """Handle IPv4 packets"""
@@ -287,17 +344,18 @@ class ProtoRouter(object):
         
         # Instalar Flujo Saliente
         fm = of.ofp_flow_mod()
-        fm.idle_timeout = 10
+        fm.idle_timeout = FLOW_IDLE_TIMEOUT
+        fm.flags = of.OFPFF_SEND_FLOW_REM
         # Filtro (Saliente)
         fm.match.nw_src = ip_pkt.srcip
         fm.match.nw_dst = ip_pkt.dstip
-        fm.match.dl_type = 0x800
+        fm.match.dl_type = ethernet.IP_TYPE
         fm.match.in_port = in_port
         fm.match.nw_proto = ip_pkt.protocol
         if pub_port is not None:
             fm.match.tp_src = ip_pkt.payload.srcport
             fm.match.tp_dst = ip_pkt.payload.dstport
-        
+
         # Acción (Saliente): IP/puerto origen privados -> IP pública/puerto público
         fm.actions.append(of.ofp_action_nw_addr.set_src(PUBLIC_IP))
         if pub_port is not None:
@@ -309,11 +367,12 @@ class ProtoRouter(object):
         
         # Instalar Flujo Entrante (para respuesta)
         fm_back = of.ofp_flow_mod()
-        fm_back.idle_timeout = 10
+        fm_back.idle_timeout = FLOW_IDLE_TIMEOUT
+        fm_back.flags = of.OFPFF_SEND_FLOW_REM
         # Filtro (Entrante)
         fm_back.match.nw_src = ip_pkt.dstip
         fm_back.match.nw_dst = PUBLIC_IP
-        fm_back.match.dl_type = 0x800
+        fm_back.match.dl_type = ethernet.IP_TYPE
         fm_back.match.in_port = PUBLIC_PORT
         fm_back.match.nw_proto = ip_pkt.protocol
         if pub_port is not None:
@@ -333,7 +392,11 @@ class ProtoRouter(object):
         fm_back.actions.append(of.ofp_action_dl_addr.set_dst(src_mac))
         fm_back.actions.append(of.ofp_action_output(port=in_port))
         self.connection.send(fm_back)
-        
+
+        if pub_port is not None:
+            # fm + fm_back dependen del mismo mapeo NAT: 2 referencias activas
+            self.nat_table.mark_flows_installed(ip_pkt.protocol, ip_pkt.srcip, ip_pkt.payload.srcport, count=2)
+
         # Reenviar paquete actual con MACs actualizadas
         packet.src = PUBLIC_MAC
         packet.dst = dst_mac
@@ -353,14 +416,15 @@ class ProtoRouter(object):
 
 
         fm = of.ofp_flow_mod()
-        fm.idle_timeout = 10
+        fm.idle_timeout = FLOW_IDLE_TIMEOUT
+        fm.flags = of.OFPFF_SEND_FLOW_REM
         fm.match.nw_src = ip_pkt.srcip
         fm.match.nw_dst = ip_pkt.dstip
         fm.match.nw_proto = ip_pkt.protocol
         if priv_port is not None:
             fm.match.tp_src = ip_pkt.payload.srcport
             fm.match.tp_dst = ip_pkt.payload.dstport
-        fm.match.dl_type = 0x0800  # IPv4
+        fm.match.dl_type = ethernet.IP_TYPE
         fm.match.in_port = in_port
 
         # Des-traducción: IP pública/puerto público -> IP/puerto privados
@@ -371,6 +435,9 @@ class ProtoRouter(object):
         fm.actions.append(of.ofp_action_dl_addr.set_dst(dst_mac))
         fm.actions.append(of.ofp_action_output(port=dst_port))
         self.connection.send(fm)
+
+        if priv_port is not None:
+            self.nat_table.mark_flows_installed(ip_pkt.protocol, priv_ip, priv_port, count=1)
 
 
         packet.src = PRIVATE_MAC
@@ -391,10 +458,10 @@ class ProtoRouter(object):
 
 
         fm = of.ofp_flow_mod()
-        fm.idle_timeout = 10
+        fm.idle_timeout = FLOW_IDLE_TIMEOUT
         fm.match.nw_src = ip_pkt.srcip
         fm.match.nw_dst = ip_pkt.dstip
-        fm.match.dl_type = 0x0800  # IPv4
+        fm.match.dl_type = ethernet.IP_TYPE
         fm.match.in_port = in_port
 
         fm.actions.append(of.ofp_action_dl_addr.set_src(PRIVATE_MAC))
@@ -499,7 +566,7 @@ class ProtoRouter(object):
     def send_arp_request(self, target_ip, src_mac, src_ip, out_port):
 
         if target_ip in self.arp_requests:
-            if time.time() - self.arp_requests[target_ip] < 2:
+            if time.time() - self.arp_requests[target_ip] < ARP_REQUEST_COOLDOWN:
                 return
         
         self.arp_requests[target_ip] = time.time()

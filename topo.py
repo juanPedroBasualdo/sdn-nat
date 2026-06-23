@@ -31,24 +31,28 @@ class NATTopo(Topo):
     def build(self):
         s1 = self.addSwitch('s1')
         h1 = self.addHost('h1', 
-                         ip='200.0.0.1/24',
-                         defaultRoute='via 200.0.0.254',
-                         mac='aa:bb:cc:dd:11:22:33:44')
+                        ip='200.0.0.1/24',
+                        defaultRoute='via 200.0.0.254',
+                        mac='ca:fe:ba:be:00:01')
         h2 = self.addHost('h2', 
-                         ip='192.168.1.2/24',
-                         defaultRoute='via 192.168.1.254')
+                        ip='192.168.1.2/24',
+                        defaultRoute='via 192.168.1.254',
+                        mac='ca:fe:00:00:00:02')
         
         h3 = self.addHost('h3', 
-                         ip='192.168.1.3/24',
-                         defaultRoute='via 192.168.1.254')
+                        ip='192.168.1.3/24',
+                        defaultRoute='via 192.168.1.254',
+                        mac='ca:fe:00:00:00:03')
         
         h4 = self.addHost('h4', 
-                         ip='192.168.1.4/24',
-                         defaultRoute='via 192.168.1.254')
+                        ip='192.168.1.4/24',
+                        defaultRoute='via 192.168.1.254',
+                        mac='ca:fe:00:00:00:04')
         
         h5 = self.addHost('h5', 
-                         ip='192.168.1.5/24',
-                         defaultRoute='via 192.168.1.254')
+                        ip='192.168.1.5/24',
+                        defaultRoute='via 192.168.1.254',
+                        mac='ca:fe:00:00:00:05')
         
         # Add links
         self.addLink(h1, s1)

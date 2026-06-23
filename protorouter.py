@@ -22,8 +22,8 @@ PRIVATE_SUBNET = IPAddr("192.168.1.0")      # Red interna
 PRIVATE_MASK = 24                           # Máscara de la red interna
 PRIVATE_IP = IPAddr("192.168.1.254")        # IP del router en la red privada
 PUBLIC_IP = IPAddr("200.0.0.254")           # IP del router en la red pública
-PUBLIC_MAC = EthAddr("00:00:00:aa:aa:aa")   # MAC del router hacia la red pública
-PRIVATE_MAC = EthAddr("00:00:00:bb:bb:bb")  # MAC del router hacia la red privada
+PUBLIC_MAC = EthAddr("00:00:00:aa:aa:cc")   # MAC del router hacia la red pública
+PRIVATE_MAC = EthAddr("00:00:00:bb:bb:ab")  # MAC del router hacia la red privada
 PUBLIC_PORT = 1                             # Puerto del switch conectado a la red pública
 
 
@@ -150,8 +150,8 @@ class ProtoRouter(object):
 
         # ARP Stuff
         self.arp_table = ARPTable(timeout=60)
-        self.pending_packets = {}
-        self.arp_requests = {}
+        self.pending_packets = {} # NOTE: dstip -> (event, packet, port)
+        self.arp_requests = {} # NOTE: target_ip -> time
 
     def get_free_port(self, protocol):
         """Finds and returns free ports for NAT Translation"""
@@ -172,6 +172,7 @@ class ProtoRouter(object):
                 return None
 
     def _handle_PacketIn(self, event):
+        # breakpoint()
         if not event.parsed.parsed:
             log.warning("[DROP] PacketIn con trama no reconocida. POX no pudo decodificar el paquete.")
             return
@@ -180,8 +181,7 @@ class ProtoRouter(object):
         
         if event.parsed.type == ethernet.ARP_TYPE:
             self.handle_arp(event)
-
-        if event.parsed.type == ethernet.IP_TYPE:
+        elif event.parsed.type == ethernet.IP_TYPE:
             self.handle_ip(event)
         else:
             log_color(YELLOW, f"Paquete ignorado: protocolo distinto de IPv4 o ARP. (tipo: {event.parsed.type})")
@@ -197,36 +197,50 @@ class ProtoRouter(object):
         log_color(YELLOW, f"RECIBIDO: {ip_pkt.srcip} -> {ip_pkt.dstip} | MAC: {packet.src} -> {packet.dst} | In Port: {in_port}")
         
         # Check if source is from private network (outbound: private -> public)
-        if ip_pkt.srcip.inNetwork(PRIVATE_SUBNET, PRIVATE_MASK):
-            log_color(GREEN, f"MATCH: {ip_pkt.dstip} es público -> enrutando a público")
+        if ip_pkt.srcip.inNetwork(PRIVATE_SUBNET, PRIVATE_MASK):  
+            if not ip_pkt.dstip.inNetwork(PRIVATE_SUBNET, PRIVATE_MASK):          
+                log_color(GREEN, f"MATCH: {ip_pkt.dstip} es público -> enrutando a público")
 
-            pub_port = None
-            if payload_protocol == ipv4.ICMP_PROTOCOL:
-                icmp_pkt = ip_pkt.payload
-                id_icmp = icmp_pkt.payload.id
-                if not self.icmp_table.is_translatable(id_icmp):
-                    self.icmp_table.update(id_icmp, ip_pkt.srcip)
-            elif payload_protocol == ipv4.TCP_PROTOCOL or payload_protocol == ipv4.UDP_PROTOCOL:
-                tp_pkt = ip_pkt.payload
-                src_port = tp_pkt.srcport
-                pub_port = self.nat_table.lookup_outbound(payload_protocol, ip_pkt.srcip, src_port)
-                if pub_port is None:
-                    pub_port = self.get_free_port(payload_protocol)
-                    self.nat_table.add(payload_protocol, ip_pkt.srcip, src_port, pub_port)
+                pub_port = None
+                if payload_protocol == ipv4.ICMP_PROTOCOL:
+                    icmp_pkt = ip_pkt.payload
+                    id_icmp = icmp_pkt.payload.id
+                    if not self.icmp_table.is_translatable(id_icmp):
+                        self.icmp_table.update(id_icmp, ip_pkt.srcip)
+                elif payload_protocol == ipv4.TCP_PROTOCOL or payload_protocol == ipv4.UDP_PROTOCOL:
+                    tp_pkt = ip_pkt.payload
+                    src_port = tp_pkt.srcport
+                    pub_port = self.nat_table.lookup_outbound(payload_protocol, ip_pkt.srcip, src_port)
+                    if pub_port is None:
+                        pub_port = self.get_free_port(payload_protocol)
+                        self.nat_table.add(payload_protocol, ip_pkt.srcip, src_port, pub_port)
 
-            dst_ip = ip_pkt.dstip
-            dst_mac = self.arp_table.lookup(dst_ip)
+                dst_ip = ip_pkt.dstip
+                dst_mac = self.arp_table.lookup(dst_ip)
 
-            if dst_mac is None:
-                log_color(RED, f"ARP: MAC desconocida para {dst_ip}. Enviando solicitud ARP...")
-                if dst_ip not in self.pending_packets:
-                    self.pending_packets[dst_ip] = []
-                self.pending_packets[dst_ip].append((event, packet, in_port))
-                self.send_arp_request(dst_ip, PUBLIC_MAC, PUBLIC_IP, PUBLIC_PORT)
-                return
-            
-            self.install_outbound_flow(event, packet, ip_pkt, in_port, dst_mac, pub_port)
-        
+                if dst_mac is None:
+                    log_color(RED, f"ARP: MAC desconocida para {dst_ip}. Enviando solicitud ARP...")
+                    if dst_ip not in self.pending_packets:
+                        self.pending_packets[dst_ip] = []
+                    self.pending_packets[dst_ip].append((event, packet, in_port))
+                    self.send_arp_request(dst_ip, PUBLIC_MAC, PUBLIC_IP, PUBLIC_PORT)
+                    return
+
+                self.install_outbound_flow(event, packet, ip_pkt, in_port, dst_mac, pub_port)
+            else:
+                log_color(GREEN, f"Match: {ip_pkt.dstip} es privado -> enrutando dentro de subnet.")
+                dst_ip = ip_pkt.dstip
+                dst_mac = self.arp_table.lookup(dst_ip)
+
+                if dst_mac is None:
+                    log_color(RED, f"ARP: MAC desconocida para {dst_ip}. Enviando solicitud ARP...")
+                    if dst_ip not in self.pending_packets:
+                        self.pending_packets[dst_ip] = []
+                    self.pending_packets[dst_ip].append((event, packet, in_port))
+                    self.send_arp_request(dst_ip, PUBLIC_MAC, PUBLIC_IP, PUBLIC_PORT)
+                    return
+                
+                self.install_subnet_flow(event, packet, ip_pkt, in_port, dst_mac)
   
         elif ip_pkt.dstip == PUBLIC_IP:
             log_color(GREEN, f"MATCH: {ip_pkt.dstip} es la IP pública del NAT -> traduciendo hacia privado")
@@ -364,19 +378,51 @@ class ProtoRouter(object):
         
         log_color(CYAN, f"ENVIANDO: {ip_pkt.srcip} -> {ip_pkt.dstip} | {PRIVATE_MAC} -> {dst_mac}")
 
+    def install_subnet_flow(self, event, packet, ip_pkt, in_port, dst_mac):
+        """Install inbound flow (public -> private)"""
+        log_color(GREEN, f"Instalando flujo entrante: {ip_pkt.srcip} -> {ip_pkt.dstip}")
+        
+ 
+        fm = of.ofp_flow_mod()
+        fm.idle_timeout = 10
+        fm.match.nw_src = ip_pkt.srcip
+        fm.match.nw_dst = ip_pkt.dstip
+        fm.match.dl_type = 0x0800  # IPv4
+        fm.match.in_port = in_port  
+        
+        fm.actions.append(of.ofp_action_dl_addr.set_src(PRIVATE_MAC))
+        fm.actions.append(of.ofp_action_dl_addr.set_dst(dst_mac))
+        fm.actions.append(of.ofp_action_output(port=of.OFPP_FLOOD))  
+        
+        self.connection.send(fm)
+        
+   
+        packet.src = PRIVATE_MAC
+        packet.dst = dst_mac
+        msg = of.ofp_packet_out()
+        msg.data = packet.pack()
+        msg.actions.append(of.ofp_action_output(port=of.OFPP_FLOOD))
+        self.connection.send(msg)
+        
+        log_color(CYAN, f"ENVIANDO: {ip_pkt.srcip} -> {ip_pkt.dstip} | {PRIVATE_MAC} -> {dst_mac}")
+
+
     def handle_arp(self, event):
+        # breakpoint()
         packet = event.parsed
         arp_pkt = packet.payload
         in_port = event.port
         
         log_color(CYAN, f"ARP: {arp_pkt.opcode} | {arp_pkt.protosrc} -> {arp_pkt.protodst}")
         
+        # El controller se guarda la MAC si no la tenía ya en su MAC table.
         if arp_pkt.protosrc != IPAddr("0.0.0.0"):
             if not self.arp_table.lookup(arp_pkt.protosrc):
                 self.arp_table.update(arp_pkt.protosrc, arp_pkt.hwsrc)
             else:
                 log_color(CYAN, f"ARP: {arp_pkt.protosrc} ya estaba en la tabla ARP")
         
+        # Me fijo si no es reply o request
         if arp_pkt.opcode == arp.REQUEST:
             target_ip = arp_pkt.protodst
             
@@ -386,16 +432,35 @@ class ProtoRouter(object):
             elif target_ip == PUBLIC_IP:
                 self.send_arp_reply(arp_pkt.hwsrc, arp_pkt.protosrc, PUBLIC_MAC, PUBLIC_IP, in_port)
                 return
+            elif target_ip.inNetwork(PRIVATE_SUBNET, PRIVATE_MASK):
+                dst_ip = arp_pkt.protodst
+                dst_mac = self.arp_table.lookup(dst_ip)
+                if dst_mac is None: # NOTE: Me guardo el ARP Rq
+                    log_color(RED, f"ARP: MAC desconocida para {dst_ip} dentro de subnet -> mando broadcast.")
+                    if dst_ip not in self.pending_packets:
+                        self.pending_packets[dst_ip] = []
+                    self.pending_packets[target_ip].append((event, packet, in_port))
+                    self.send_arp_request(dst_ip, PRIVATE_MAC, PRIVATE_IP, of.OFPP_FLOOD)
+                else:
+                    log_color(GREEN, f"ARP: MAC conocida para {dst_ip}. Enviando respuesta...")
+                    
+                    self.send_arp_reply(arp_pkt.hwsrc, arp_pkt.protosrc, dst_mac, dst_ip, in_port)
+
+                
+
         
         elif arp_pkt.opcode == arp.REPLY:
             target_ip = arp_pkt.protosrc
             target_mac = arp_pkt.hwsrc
             self.arp_table.update(target_ip, target_mac)
-            
-            if target_ip in self.pending_packets:
+
+            if target_ip in self.pending_packets: #NOTE - Proceso paquetes pendientes.
                 log_color(GREEN, f"ARP Reply procesada: {target_ip} -> {target_mac}. enviando paquetes pendientes...")
                 for pending_event, pending_packet, pending_port in self.pending_packets[target_ip]:
-                    self.handle_ip(pending_event)
+                    if pending_packet.type == ethernet.IP_TYPE:
+                        self.handle_ip(pending_event)
+                    elif pending_packet.type == ethernet.ARP_TYPE:
+                        self.handle_arp(pending_event)
                 del self.pending_packets[target_ip]
     
     def send_arp_reply(self, target_mac, target_ip, src_mac, src_ip, out_port):

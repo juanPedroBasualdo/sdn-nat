@@ -45,25 +45,25 @@ En otra terminal, ejecutar:
 
 1. Modificar, de acuerdo a lo indicado por los docentes, las direcciones IP y/o MAC parametrizadas en los scripts Python.
 2. Iniciar el controlador en una terminal:
-    - python3 pox.py <controller_file> 
+    - `python3 pox.py <controller_file>`
 3. Ejecutar la topología en otra terminal:
-    - sudo python3 topo.py
+    - `sudo python3 topo.py`
 4. Abrir, desde mininet, terminales xterm para el server y clientes:
-    - mininet> xterm h1 h2 h3 (*)
+    - `mininet> xterm h1 h2 h3` **(*)**
  
  
-    (*) El tamaño de font se puede ajustar con Ctrl + Botón Derecho o lanzándolo con mininet> h1 xterm -fa Monospace -fs <tamaño> &
+    **(*)** El tamaño de font se puede ajustar con Ctrl + Botón Derecho o lanzándolo con mininet> h1 xterm -fa Monospace -fs <tamaño> &
     
 ### Prueba con Server y Un Cliente
 
 1. Iniciar Wireshark tanto en el cliente como en el servidor:
-    - mininet> h2 wireshark >/dev/null 2>&1 &
-    - mininet> h1 wireshark >/dev/null 2>&1 &
+    - `mininet> h2 wireshark >/dev/null 2>&1 &`
+    - `mininet> h1 wireshark >/dev/null 2>&1 &`
 2. Correr el server iperf desde la xterm de h1:
-    - iperf -s
+    - `iperf -s`
 3. Iniciar capturas en ambas instancias de Wireshark.
 4. Ejecutar cliente iperf desde la xterm de h2:
-    - iperf -c <ip_h1>
+    - `iperf -c <ip_h1>`
 5. Verificar:
     - Que la conexión llegue al server iperf desde la IP pública del NAT.
     - La traducción de IP y puerto origen (visibles en las salidas de iperf).
@@ -71,7 +71,7 @@ En otra terminal, ejecutar:
     - Intercambio de ARP (requests y replies)
     - IPs, MACs, puertos TCP/UDP, etc..
     - La instalación de flujos en el switch:
-        - sudo ovs-ofctl dump-flows s1  en otra terminal de Linux.
+        - `sudo ovs-ofctl dump-flows s1` en otra terminal de Linux.
     - Interpretar el significado de los principales campos de los flujos instalados.
 6. Repetir con UDP.
 

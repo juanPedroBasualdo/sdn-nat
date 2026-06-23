@@ -237,9 +237,9 @@ class ProtoRouter(object):
                     if dst_ip not in self.pending_packets:
                         self.pending_packets[dst_ip] = []
                     self.pending_packets[dst_ip].append((event, packet, in_port))
-                    self.send_arp_request(dst_ip, PUBLIC_MAC, PUBLIC_IP, PUBLIC_PORT)
+                    self.send_arp_request(dst_ip, PRIVATE_MAC, PRIVATE_IP, of.OFPP_FLOOD)
                     return
-                
+
                 self.install_subnet_flow(event, packet, ip_pkt, in_port, dst_mac)
   
         elif ip_pkt.dstip == PUBLIC_IP:

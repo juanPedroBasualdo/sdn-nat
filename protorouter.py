@@ -30,24 +30,29 @@ PUBLIC_PORT = 1                             # Puerto del switch conectado a la r
 class ARPTable:
     """Dynamic ARP table with timeout"""
     def __init__(self, timeout=60):
-        self.entries = {}  # IP -> (MAC, timestamp)
+        self.entries = {}  # IP -> (MAC, switch_port, timestamp)
         self.timeout = timeout
-    
-    def update(self, ip, mac):
+
+    def update(self, ip, mac, port):
         """Add or update an ARP entry"""
-        self.entries[ip] = (mac, time.time())
-        log_color(CYAN, f"Nueva entrada en la tabla ARP: {ip} -> {mac}")
-    
+        self.entries[ip] = (mac, port, time.time())
+        log_color(CYAN, f"Nueva entrada en la tabla ARP: {ip} -> {mac} (puerto {port})")
+
     def lookup(self, ip):
         """Look up a MAC address for an IP. Returns None if not found or expired."""
+        entry = self.lookup_with_port(ip)
+        return entry[0] if entry is not None else None
+
+    def lookup_with_port(self, ip):
+        """Look up (MAC, switch_port) for an IP. Returns None if not found or expired."""
         if ip in self.entries:
-            mac, timestamp = self.entries[ip]
+            mac, port, timestamp = self.entries[ip]
             if time.time() - timestamp < self.timeout:
-                return mac
+                return mac, port
             else:
                 del self.entries[ip]
         return None
-    
+
     def is_known(self, ip):
         """Check if IP is in the table and not expired"""
         return self.lookup(ip) is not None
@@ -230,9 +235,9 @@ class ProtoRouter(object):
             else:
                 log_color(GREEN, f"Match: {ip_pkt.dstip} es privado -> enrutando dentro de subnet.")
                 dst_ip = ip_pkt.dstip
-                dst_mac = self.arp_table.lookup(dst_ip)
+                dst_entry = self.arp_table.lookup_with_port(dst_ip)
 
-                if dst_mac is None:
+                if dst_entry is None:
                     log_color(RED, f"ARP: MAC desconocida para {dst_ip}. Enviando solicitud ARP...")
                     if dst_ip not in self.pending_packets:
                         self.pending_packets[dst_ip] = []
@@ -240,7 +245,8 @@ class ProtoRouter(object):
                     self.send_arp_request(dst_ip, PRIVATE_MAC, PRIVATE_IP, of.OFPP_FLOOD)
                     return
 
-                self.install_subnet_flow(event, packet, ip_pkt, in_port, dst_mac)
+                dst_mac, dst_port = dst_entry
+                self.install_subnet_flow(event, packet, ip_pkt, in_port, dst_mac, dst_port)
   
         elif ip_pkt.dstip == PUBLIC_IP:
             log_color(GREEN, f"MATCH: {ip_pkt.dstip} es la IP pública del NAT -> traduciendo hacia privado")
@@ -259,17 +265,18 @@ class ProtoRouter(object):
             if dst_ip is None:
                 log_color(RED, "NAT: sin traducción para el paquete entrante. Descartando.")
                 return
-            dst_mac = self.arp_table.lookup(dst_ip)
+            dst_entry = self.arp_table.lookup_with_port(dst_ip)
 
-            if dst_mac is None:
+            if dst_entry is None:
                 log_color(RED, f"ARP: MAC desconocida para {dst_ip}. Enviando solicitud ARP...")
                 if dst_ip not in self.pending_packets:
                     self.pending_packets[dst_ip] = []
                 self.pending_packets[dst_ip].append((event, packet, in_port))
                 self.send_arp_request(dst_ip, PRIVATE_MAC, PRIVATE_IP, of.OFPP_FLOOD)
                 return
-            
-            self.install_inbound_flow(event, packet, ip_pkt, in_port, dst_mac, dst_ip, priv_port)
+
+            dst_mac, dst_port = dst_entry
+            self.install_inbound_flow(event, packet, ip_pkt, in_port, dst_mac, dst_ip, priv_port, dst_port)
     
         else:
             log_color(RED, f"NO MATCH: {ip_pkt.srcip} no pertenece a {PRIVATE_SUBNET}/{PRIVATE_MASK}")
@@ -340,11 +347,11 @@ class ProtoRouter(object):
         
         log_color(CYAN, f"ENVIANDO: {ip_pkt.srcip} -> {ip_pkt.dstip} | {PUBLIC_MAC} -> {dst_mac} | Out: {PUBLIC_PORT}")
     
-    def install_inbound_flow(self, event, packet, ip_pkt, in_port, dst_mac, priv_ip, priv_port):
+    def install_inbound_flow(self, event, packet, ip_pkt, in_port, dst_mac, priv_ip, priv_port, dst_port):
         """Install inbound flow (public -> private)"""
         log_color(GREEN, f"Instalando flujo entrante: {PRIVATE_IP} -> {ip_pkt.dstip}")
-        
- 
+
+
         fm = of.ofp_flow_mod()
         fm.idle_timeout = 10
         fm.match.nw_src = ip_pkt.srcip
@@ -354,18 +361,18 @@ class ProtoRouter(object):
             fm.match.tp_src = ip_pkt.payload.srcport
             fm.match.tp_dst = ip_pkt.payload.dstport
         fm.match.dl_type = 0x0800  # IPv4
-        fm.match.in_port = in_port  
-        
+        fm.match.in_port = in_port
+
         # Des-traducción: IP pública/puerto público -> IP/puerto privados
         fm.actions.append(of.ofp_action_nw_addr.set_dst(priv_ip))
         if priv_port is not None:
             fm.actions.append(of.ofp_action_tp_port.set_dst(priv_port))
         fm.actions.append(of.ofp_action_dl_addr.set_src(PRIVATE_MAC))
         fm.actions.append(of.ofp_action_dl_addr.set_dst(dst_mac))
-        fm.actions.append(of.ofp_action_output(port=of.OFPP_FLOOD))  
+        fm.actions.append(of.ofp_action_output(port=dst_port))
         self.connection.send(fm)
-        
-   
+
+
         packet.src = PRIVATE_MAC
         packet.dst = dst_mac
         ip_pkt.dstip = priv_ip
@@ -373,38 +380,38 @@ class ProtoRouter(object):
             ip_pkt.payload.dstport = priv_port
         msg = of.ofp_packet_out()
         msg.data = packet.pack()
-        msg.actions.append(of.ofp_action_output(port=of.OFPP_FLOOD))
+        msg.actions.append(of.ofp_action_output(port=dst_port))
         self.connection.send(msg)
-        
-        log_color(CYAN, f"ENVIANDO: {ip_pkt.srcip} -> {ip_pkt.dstip} | {PRIVATE_MAC} -> {dst_mac}")
 
-    def install_subnet_flow(self, event, packet, ip_pkt, in_port, dst_mac):
+        log_color(CYAN, f"ENVIANDO: {ip_pkt.srcip} -> {ip_pkt.dstip} | {PRIVATE_MAC} -> {dst_mac} | Out: {dst_port}")
+
+    def install_subnet_flow(self, event, packet, ip_pkt, in_port, dst_mac, dst_port):
         """Install inbound flow (public -> private)"""
         log_color(GREEN, f"Instalando flujo entrante: {ip_pkt.srcip} -> {ip_pkt.dstip}")
-        
- 
+
+
         fm = of.ofp_flow_mod()
         fm.idle_timeout = 10
         fm.match.nw_src = ip_pkt.srcip
         fm.match.nw_dst = ip_pkt.dstip
         fm.match.dl_type = 0x0800  # IPv4
-        fm.match.in_port = in_port  
-        
+        fm.match.in_port = in_port
+
         fm.actions.append(of.ofp_action_dl_addr.set_src(PRIVATE_MAC))
         fm.actions.append(of.ofp_action_dl_addr.set_dst(dst_mac))
-        fm.actions.append(of.ofp_action_output(port=of.OFPP_FLOOD))  
-        
+        fm.actions.append(of.ofp_action_output(port=dst_port))
+
         self.connection.send(fm)
-        
-   
+
+
         packet.src = PRIVATE_MAC
         packet.dst = dst_mac
         msg = of.ofp_packet_out()
         msg.data = packet.pack()
-        msg.actions.append(of.ofp_action_output(port=of.OFPP_FLOOD))
+        msg.actions.append(of.ofp_action_output(port=dst_port))
         self.connection.send(msg)
         
-        log_color(CYAN, f"ENVIANDO: {ip_pkt.srcip} -> {ip_pkt.dstip} | {PRIVATE_MAC} -> {dst_mac}")
+        log_color(CYAN, f"ENVIANDO: {ip_pkt.srcip} -> {ip_pkt.dstip} | {PRIVATE_MAC} -> {dst_mac} | Out: {dst_port}")
 
 
     def handle_arp(self, event):
@@ -418,7 +425,7 @@ class ProtoRouter(object):
         # El controller se guarda la MAC si no la tenía ya en su MAC table.
         if arp_pkt.protosrc != IPAddr("0.0.0.0"):
             if not self.arp_table.lookup(arp_pkt.protosrc):
-                self.arp_table.update(arp_pkt.protosrc, arp_pkt.hwsrc)
+                self.arp_table.update(arp_pkt.protosrc, arp_pkt.hwsrc, in_port)
             else:
                 log_color(CYAN, f"ARP: {arp_pkt.protosrc} ya estaba en la tabla ARP")
         
@@ -452,7 +459,7 @@ class ProtoRouter(object):
         elif arp_pkt.opcode == arp.REPLY:
             target_ip = arp_pkt.protosrc
             target_mac = arp_pkt.hwsrc
-            self.arp_table.update(target_ip, target_mac)
+            self.arp_table.update(target_ip, target_mac, in_port)
 
             if target_ip in self.pending_packets: #NOTE - Proceso paquetes pendientes.
                 log_color(GREEN, f"ARP Reply procesada: {target_ip} -> {target_mac}. enviando paquetes pendientes...")
